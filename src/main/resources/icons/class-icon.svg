@@ -1,0 +1,26 @@
+<svg width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="classGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#FF9800;stop-opacity:1" />
+      <stop offset="100%" style="stop-color:#F57C00;stop-opacity:1" />
+    </linearGradient>
+  </defs>
+  <!-- C# Class representation with curly braces -->
+  <rect x="3" y="2" width="10" height="12" rx="1" fill="url(#classGradient)" stroke="#E65100" stroke-width="1"/>
+
+  <!-- Class structure indicators -->
+  <line x1="4" y1="5" x2="12" y2="5" stroke="#BF360C" stroke-width="1" opacity="0.7"/>
+  <line x1="4" y1="7" x2="12" y2="7" stroke="#BF360C" stroke-width="1" opacity="0.7"/>
+  
+  <!-- Properties/fields indicators (small rectangles) -->
+  <rect x="5" y="3.5" width="1" height="0.8" fill="#BF360C" opacity="0.8"/>
+  <rect x="7" y="3.5" width="1" height="0.8" fill="#BF360C" opacity="0.8"/>
+  
+  <!-- Methods indicators (small circles) -->
+  <circle cx="5.5" cy="6" r="0.4" fill="#BF360C" opacity="0.8"/>
+  <circle cx="7.5" cy="6" r="0.4" fill="#BF360C" opacity="0.8"/>
+  <circle cx="9.5" cy="6" r="0.4" fill="#BF360C" opacity="0.8"/>
+  
+  <!-- C# specific indicators -->
+  <text x="5" y="12" font-family="monospace" font-size="3" fill="#BF360C" font-weight="bold">C#</text>
+</svg>

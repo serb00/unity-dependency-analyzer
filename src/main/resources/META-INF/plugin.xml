@@ -31,7 +31,24 @@
         <toolWindow id="UnityDependencyAnalyzer"
                     secondary="true"
                     anchor="bottom"
+                    icon="icons/dependency-analyzer-icon.svg"
                     factoryClass="com.serb00.dependencyanalyzer.toolWindow.DependencyAnalyzerToolWindowFactory"/>
+        
+        <applicationConfigurable parentId="tools"
+                                 instance="com.serb00.dependencyanalyzer.settings.DependencyAnalyzerConfigurable"
+                                 id="com.serb00.dependencyanalyzer.settings.DependencyAnalyzerConfigurable"
+                                 displayName="Unity Dependency Analyzer"/>
+        
+        <applicationService serviceImplementation="com.serb00.dependencyanalyzer.settings.DependencyAnalyzerSettings"/>
+        <projectService serviceImplementation="com.serb00.dependencyanalyzer.services.AutomatedCheckService"/>
+        
+        <postStartupActivity implementation="com.serb00.dependencyanalyzer.listeners.ProjectStartupActivity"/>
+        
+        <checkinHandlerFactory implementation="com.serb00.dependencyanalyzer.listeners.GitCommitListener"/>
+        
+        <notificationGroup id="Unity Dependency Analyzer"
+                          displayType="BALLOON"
+                          key="notification.group.unity.dependency.analyzer"/>
     </extensions>
 
     <actions>

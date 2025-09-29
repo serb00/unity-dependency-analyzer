@@ -1,0 +1,14 @@
+<svg width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="circularGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#F44336;stop-opacity:1" />
+      <stop offset="100%" style="stop-color:#C62828;stop-opacity:1" />
+    </linearGradient>
+  </defs>
+  <!-- Circular dependency representation -->
+  <circle cx="8" cy="8" r="6" fill="none" stroke="url(#circularGradient)" stroke-width="2"/>
+  <!-- Arrow indicating circular flow -->
+  <!-- Warning indicator -->
+  <circle cx="8" cy="8" r="2" fill="#FFEB3B" stroke="#F57F17" stroke-width="1"/>
+  <text x="8" y="10" text-anchor="middle" font-family="Arial, sans-serif" font-size="8" font-weight="bold" fill="#E65100">!</text>
+</svg>

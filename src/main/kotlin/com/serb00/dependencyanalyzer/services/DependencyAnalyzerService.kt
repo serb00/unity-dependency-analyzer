@@ -1,18 +1,21 @@
 package com.serb00.dependencyanalyzer.services
 
+import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.components.Service
+import com.intellij.openapi.diagnostic.thisLogger
+import com.intellij.openapi.fileTypes.FileTypeRegistry
 import com.intellij.openapi.project.Project
+import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiManager
 import com.intellij.psi.search.FileTypeIndex
 import com.intellij.psi.search.GlobalSearchScope
-import com.intellij.psi.PsiFile
-import com.intellij.openapi.fileTypes.FileType
-import com.intellij.openapi.fileTypes.FileTypeRegistry
-import com.serb00.dependencyanalyzer.models.*
+import com.serb00.dependencyanalyzer.models.AnalysisType
+import com.serb00.dependencyanalyzer.models.DependencyDetail
+import com.serb00.dependencyanalyzer.models.DependencyGraph
+import com.serb00.dependencyanalyzer.models.DependencyNode
 import com.serb00.dependencyanalyzer.utils.CircularDependencyDetector
+import com.serb00.dependencyanalyzer.utils.GraphvizExporter
 import java.util.regex.Pattern
-import kotlin.collections.component1
-import kotlin.collections.component2
 
 /**
  * Core service for analyzing Unity C# dependencies
@@ -21,6 +24,7 @@ import kotlin.collections.component2
 @Service(Service.Level.PROJECT)
 class DependencyAnalyzerService(private val project: Project) {
     
+    private val logger = thisLogger()
     private val psiManager = PsiManager.getInstance(project)
     
     /**
@@ -30,20 +34,83 @@ class DependencyAnalyzerService(private val project: Project) {
         return when (analysisType) {
             AnalysisType.NAMESPACE -> analyzeNamespaceDependencies()
             AnalysisType.CLASS -> analyzeClassDependencies()
-            AnalysisType.CLASS_FILTERED -> analyzeClassDependenciesFiltered()
-            AnalysisType.SYSTEMS_ONLY -> analyzeSystemsDependencies()
         }
     }
     
     /**
+     * Analyze dependencies for multiple analysis types and merge results
+     */
+    fun analyzeDependencies(analysisTypes: Set<AnalysisType>): List<DependencyGraph> {
+        println("DEBUG: Running multi-analysis with types: $analysisTypes")
+        
+        if (analysisTypes.isEmpty()) {
+            println("DEBUG: No analysis types selected, returning empty list")
+            return emptyList()
+        }
+        
+        val results = mutableListOf<DependencyGraph>()
+        
+        analysisTypes.forEach { analysisType ->
+            println("DEBUG: Running analysis for type: $analysisType")
+            val result = analyzeDependencies(analysisType)
+            results.add(result)
+            println("DEBUG: Completed analysis for $analysisType - found ${result.nodes.size} nodes, ${result.circularDependencies.size} circular deps")
+        }
+        
+        return results
+    }
+    
+    // Cache for graphs to avoid recomputation
+    private val graphCache = mutableMapOf<AnalysisType, DependencyGraph>()
+    
+    /**
+     * Get or create a cached graph for the specified analysis type
+     */
+    fun getOrCreateGraph(analysisType: AnalysisType): DependencyGraph {
+        return graphCache.getOrPut(analysisType) {
+            analyzeDependencies(analysisType)
+        }
+    }
+    
+    /**
+     * Clear the graph cache to force reanalysis
+     */
+    fun clearCache() {
+        graphCache.clear()
+    }
+    
+    /**
+     * Export dependency graph to Graphviz DOT format and copy to clipboard
+     */
+    fun exportToGraphviz(analysisType: AnalysisType): Boolean {
+        val graph = getOrCreateGraph(analysisType)
+        return GraphvizExporter.exportToClipboard(graph, analysisType)
+    }
+    
+    /**
      * Get all C# files in the project
+     * This method must be called from within a ReadAction to avoid EDT violations
      */
     private fun getAllCSharpFiles(): Collection<PsiFile> {
-        val scope = GlobalSearchScope.projectScope(project)
-        val fileTypeRegistry = FileTypeRegistry.getInstance()
-        val csharpFileType = fileTypeRegistry.getFileTypeByExtension("cs")
-        val virtualFiles = FileTypeIndex.getFiles(csharpFileType, scope)
-        return virtualFiles.mapNotNull { psiManager.findFile(it) }
+        return ReadAction.compute<Collection<PsiFile>, Exception> {
+            try {
+                val scope = GlobalSearchScope.projectScope(project)
+                val fileTypeRegistry = FileTypeRegistry.getInstance()
+                val csharpFileType = fileTypeRegistry.getFileTypeByExtension("cs")
+                val virtualFiles = FileTypeIndex.getFiles(csharpFileType, scope)
+                virtualFiles.mapNotNull { virtualFile ->
+                    try {
+                        psiManager.findFile(virtualFile)
+                    } catch (e: Exception) {
+                        logger.warn("Failed to process file: ${virtualFile.path}", e)
+                        null
+                    }
+                }
+            } catch (e: Exception) {
+                logger.error("Failed to get C# files", e)
+                emptyList()
+            }
+        }
     }
     
     /**
@@ -194,7 +261,108 @@ class DependencyAnalyzerService(private val project: Project) {
     }
     
     /**
-     * Analyze class-level dependencies
+     * Data class to represent a class definition with its boundaries
+     */
+    private data class ClassDefinition(
+        val name: String,
+        val fullName: String,
+        val namespace: String,
+        val startLine: Int,
+        val endLine: Int,
+        val content: List<String>
+    )
+    
+    /**
+     * Extract class definitions with their scope boundaries from file content
+     */
+    private fun extractClassDefinitions(content: String, namespace: String): List<ClassDefinition> {
+        val cleanContent = removeComments(content)
+        val lines = cleanContent.split('\n')
+        val classDefinitions = mutableListOf<ClassDefinition>()
+        
+        val classPatterns = listOf(
+            "(?:public|internal|private)?\\s*(?:static\\s+)?(?:partial\\s+)?(?:abstract\\s+)?class\\s+(\\w+)",
+            "(?:public|internal|private)?\\s*(?:static\\s+)?(?:partial\\s+)?(?:sealed\\s+)?class\\s+(\\w+)",
+            "(?:public|internal|private)?\\s*struct\\s+(\\w+)",
+            "(?:public|internal|private)?\\s*(?:static\\s+)?(?:partial\\s+)?(?:abstract\\s+)?(?:sealed\\s+)?class\\s+(\\w+)"
+        )
+        
+        for (i in lines.indices) {
+            val line = lines[i].trim()
+            if (line.isEmpty() || line.startsWith("//")) continue
+            
+            for (pattern in classPatterns) {
+                val matcher = Pattern.compile(pattern).matcher(line)
+                if (matcher.find()) {
+                    val className = matcher.group(1)
+                    
+                    // Check if this is a nested class by looking for enclosing braces
+                    var isNested = false
+                    var braceBalance = 0
+                    for (j in (i - 1) downTo maxOf(0, i - 50)) {
+                        val prevLine = lines[j].trim()
+                        if (prevLine.isEmpty() || prevLine.startsWith("//")) continue
+                        
+                        if (Pattern.compile("\\b(?:class|struct)\\s+\\w+").matcher(prevLine).find()) {
+                            // Count braces between previous class and current line
+                            for (k in j until i) {
+                                val lineToCheck = lines[k]
+                                braceBalance += lineToCheck.count { it == '{' } - lineToCheck.count { it == '}' }
+                            }
+                            
+                            if (braceBalance > 0) {
+                                isNested = true
+                                break
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                    
+                    if (!isNested) {
+                        // Find the end of this class by tracking braces
+                        val startLine = i
+                        var endLine = lines.size - 1
+                        braceBalance = 0
+                        var foundOpenBrace = false
+                        
+                        for (j in i until lines.size) {
+                            val currentLine = lines[j]
+                            val openBraces = currentLine.count { it == '{' }
+                            val closeBraces = currentLine.count { it == '}' }
+                            
+                            braceBalance += openBraces - closeBraces
+                            
+                            if (openBraces > 0) foundOpenBrace = true
+                            
+                            if (foundOpenBrace && braceBalance == 0) {
+                                endLine = j
+                                break
+                            }
+                        }
+                        
+                        val classContent = lines.subList(startLine, minOf(endLine + 1, lines.size))
+                        val fullClassName = "$namespace.$className"
+                        
+                        classDefinitions.add(ClassDefinition(
+                            name = className,
+                            fullName = fullClassName,
+                            namespace = namespace,
+                            startLine = startLine,
+                            endLine = endLine,
+                            content = classContent
+                        ))
+                    }
+                    break
+                }
+            }
+        }
+        
+        return classDefinitions
+    }
+    
+    /**
+     * Analyze class-level dependencies with scope-aware analysis
      * Ported from Python lines 175-331
      */
     private fun analyzeClassDependencies(): DependencyGraph {
@@ -202,69 +370,20 @@ class DependencyAnalyzerService(private val project: Project) {
         val dependencyDetails = mutableMapOf<String, List<DependencyDetail>>()
         val allClasses = mutableMapOf<String, Pair<String, String>>() // class_name -> (namespace, full_name)
         
-        // First pass: collect all classes
+        // First pass: collect all classes using scope-aware extraction
         for (file in getAllCSharpFiles()) {
             val content = file.text
-            val cleanContent = removeComments(content)
             val namespace = extractNamespace(content) ?: "Global"
             
-            // Extract class names using regex patterns
-            val classPatterns = listOf(
-                "(?:public|internal|private)?\\s*(?:static\\s+)?(?:partial\\s+)?(?:abstract\\s+)?class\\s+(\\w+)",
-                "(?:public|internal|private)?\\s*(?:static\\s+)?(?:partial\\s+)?(?:sealed\\s+)?class\\s+(\\w+)",
-                "(?:public|internal|private)?\\s*struct\\s+(\\w+)",
-                "(?:public|internal|private)?\\s*(?:static\\s+)?(?:partial\\s+)?(?:abstract\\s+)?(?:sealed\\s+)?class\\s+(\\w+)"
-            )
+            // Extract class definitions with their scope boundaries
+            val classDefinitions = extractClassDefinitions(content, namespace)
             
-            val lines = cleanContent.split('\n')
-            val nestedClasses = mutableSetOf<String>()
-            
-            // Find non-nested classes
-            lines.forEachIndexed { i, line ->
-                val stripped = line.trim()
-                if (stripped.isEmpty() || stripped.startsWith("//")) return@forEachIndexed
-                
-                for (pattern in classPatterns) {
-                    val matcher = Pattern.compile(pattern).matcher(stripped)
-                    if (matcher.find()) {
-                        val className = matcher.group(1)
-                        
-                        // Check if this appears to be nested
-                        var isNested = false
-                        for (j in (i - 1) downTo maxOf(0, i - 50)) {
-                            val prevLine = lines[j].trim()
-                            if (prevLine.isEmpty() || prevLine.startsWith("//")) continue
-                            
-                            if (Pattern.compile("\\b(?:class|struct)\\s+\\w+").matcher(prevLine).find()) {
-                                // Count braces between previous class and current line
-                                var braceBalance = 0
-                                for (k in j until i) {
-                                    val lineToCheck = lines[k]
-                                    braceBalance += lineToCheck.count { it == '{' } - lineToCheck.count { it == '}' }
-                                }
-                                
-                                if (braceBalance > 0) {
-                                    isNested = true
-                                    nestedClasses.add(className)
-                                    break
-                                } else {
-                                    break
-                                }
-                            }
-                        }
-                        
-                        // Only add non-nested classes
-                        if (!isNested) {
-                            val fullClassName = "$namespace.$className"
-                            allClasses[className] = Pair(namespace, fullClassName)
-                        }
-                        break
-                    }
-                }
+            for (classDefinition in classDefinitions) {
+                allClasses[classDefinition.name] = Pair(classDefinition.namespace, classDefinition.fullName)
             }
         }
         
-        // Second pass: find dependencies with detailed reasons
+        // Second pass: find dependencies using scope-aware analysis
         for (file in getAllCSharpFiles()) {
             val content = file.text
             val cleanContent = removeComments(content)
@@ -272,20 +391,16 @@ class DependencyAnalyzerService(private val project: Project) {
             val customUsings = extractUsingStatements(content).map { it.first }
             val relativePath = file.virtualFile?.path?.removePrefix(project.basePath + "/") ?: file.virtualFile?.name ?: "unknown"
 
-            // Find all classes in this file
-            val currentFileClasses = allClasses.filter { (className, pair) ->
-                pair.first == namespace && Pattern.compile("(?:class|struct)\\s+${Pattern.quote(className)}").matcher(cleanContent).find()
-            }
+            // Extract class definitions with their scope boundaries
+            val classDefinitions = extractClassDefinitions(content, namespace)
             
-            // For each class in this file, find its dependencies
-            for ((className, fullClassNamePair) in currentFileClasses) {
-                val fullClassName = fullClassNamePair.second
+            // For each class defined in this file, find its dependencies within its scope
+            for (classDefinition in classDefinitions) {
+                val fullClassName = classDefinition.fullName
                 val classDeps = mutableListOf<String>()
                 val classDepDetails = mutableMapOf<String, MutableList<String>>()
                 
-                val lines = cleanContent.split('\n')
-                
-                // Look for references to other classes
+                // Look for references to other classes only within this class's scope
                 for ((otherClassName, otherPair) in allClasses) {
                     val (otherNamespace, otherFullName) = otherPair
                     if (otherFullName == fullClassName) continue // Skip self-reference
@@ -317,10 +432,12 @@ class DependencyAnalyzerService(private val project: Project) {
                     )
                     
                     var foundReferences = false
-                    lines.forEachIndexed { lineNum, line ->
+                    // Only search within this class's content, not the entire file
+                    classDefinition.content.forEachIndexed { relativeLineNum, line ->
+                        val absoluteLineNum = classDefinition.startLine + relativeLineNum
                         for ((pattern, description) in classUsagePatterns) {
                             if (Pattern.compile(pattern).matcher(line).find()) {
-                                val reason = "$description ($relativePath:${lineNum + 1})"
+                                val reason = "$description ($relativePath:${absoluteLineNum + 1})"
                                 classDepDetails.getOrPut(otherFullName) { mutableListOf() }.add(reason)
                                 foundReferences = true
                                 break
@@ -359,291 +476,6 @@ class DependencyAnalyzerService(private val project: Project) {
         return DependencyGraph(nodes, circularDeps, AnalysisType.CLASS)
     }
     
-    /**
-     * Analyze class dependencies with ECS pattern filtering
-     */
-    private fun analyzeClassDependenciesFiltered(): DependencyGraph {
-        val allDependencies = analyzeClassDependencies()
-        return filterEcsPatterns(allDependencies)
-    }
-    
-    /**
-     * Analyze only System classes (business logic)
-     * Ported from Python lines 388-497
-     */
-    private fun analyzeSystemsDependencies(): DependencyGraph {
-        val dependencies = mutableMapOf<String, List<String>>()
-        val dependencyDetails = mutableMapOf<String, List<DependencyDetail>>()
-        val allSystems = mutableSetOf<String>()
-        val systemClasses = mutableMapOf<String, Pair<String, String>>()
-        
-        // Find all System classes
-        for (file in getAllCSharpFiles()) {
-            val content = file.text
-            val cleanContent = removeComments(content)
-            val namespace = extractNamespace(content) ?: "Global"
-            
-            // Find System classes (classes ending with "System" or implementing ISystem)
-            val systemPatterns = listOf(
-                "(?:public|internal|private)?\\s*(?:partial\\s+)?(?:struct|class)\\s+(\\w*System\\w*)(?:\\s*:|\\s+implements|\\s*\\{)",
-                "(?:public|internal|private)?\\s*(?:partial\\s+)?(?:struct|class)\\s+(\\w+)\\s*:\\s*.*ISystem",
-                "(?:public|internal|private)?\\s*(?:partial\\s+)?struct\\s+(\\w+)\\s*:\\s*.*ISystem"
-            )
-            
-            for (pattern in systemPatterns) {
-                val matcher = Pattern.compile(pattern).matcher(cleanContent)
-                while (matcher.find()) {
-                    val className = matcher.group(1)
-                    if (className != null && !className.endsWith("Authoring") && 
-                        !className.endsWith("Baker") && !className.endsWith("Data")) {
-                        val fullName = "$namespace.$className"
-                        systemClasses[className] = Pair(namespace, fullName)
-                        allSystems.add(fullName)
-                    }
-                }
-            }
-        }
-        
-        // Find dependencies between systems with detailed reasons
-        for (file in getAllCSharpFiles()) {
-            val content = file.text
-            val cleanContent = removeComments(content)
-            val namespace = extractNamespace(content) ?: "Global"
-            val customUsings = extractUsingStatements(content).map { it.first }
-            val relativePath = file.virtualFile?.path?.removePrefix(project.basePath + "/") ?: file.virtualFile?.name ?: "unknown"
-            
-            // Check if this file contains any system classes
-            val currentSystems = systemClasses.filter { (systemName, pair) ->
-                pair.first == namespace && Pattern.compile("(?:struct|class)\\s+${Pattern.quote(systemName)}").matcher(cleanContent).find()
-            }
-            
-            // For each system in this file, find dependencies on other systems
-            for ((systemName, systemPair) in currentSystems) {
-                val fullSystemName = systemPair.second
-                val systemDeps = mutableListOf<String>()
-                val systemDepDetails = mutableMapOf<String, MutableList<String>>()
-                
-                val lines = cleanContent.split('\n')
-                
-                for ((otherSystemName, otherPair) in systemClasses) {
-                    val (otherNamespace, otherFullName) = otherPair
-                    if (otherFullName == fullSystemName) continue
-                    
-                    // Check namespace availability
-                    if (otherNamespace != namespace && 
-                        otherNamespace !in customUsings && 
-                        otherNamespace != "Global") {
-                        continue
-                    }
-                    
-                    // Define patterns with descriptions for system dependencies
-                    val systemUsagePatterns = listOf(
-                        "\\[UpdateBefore\\(typeof\\(${Pattern.quote(otherSystemName)}\\)\\)\\]" to "UpdateBefore dependency",
-                        "\\[UpdateAfter\\(typeof\\(${Pattern.quote(otherSystemName)}\\)\\)\\]" to "UpdateAfter dependency",
-                        "UpdateBefore.*${Pattern.quote(otherSystemName)}" to "UpdateBefore dependency",
-                        "UpdateAfter.*${Pattern.quote(otherSystemName)}" to "UpdateAfter dependency",
-                        "SystemAPI\\.GetSingleton<${Pattern.quote(otherSystemName)}>" to "SystemAPI singleton access",
-                        "World\\.GetOrCreateSystem<${Pattern.quote(otherSystemName)}>" to "system reference",
-                        "typeof\\(${Pattern.quote(otherSystemName)}\\)" to "typeof reference",
-                        "\\b${Pattern.quote(otherSystemName)}\\b.*\\s+\\w+\\s*[;=]" to "variable/field reference",
-                        "\\b${Pattern.quote(otherSystemName)}\\b" to "general reference"
-                    )
-                    
-                    var foundReferences = false
-                    lines.forEachIndexed { lineNum, line ->
-                        for ((pattern, description) in systemUsagePatterns) {
-                            if (Pattern.compile(pattern).matcher(line).find()) {
-                                val reason = "$description ($relativePath:${lineNum + 1})"
-                                systemDepDetails.getOrPut(otherFullName) { mutableListOf() }.add(reason)
-                                foundReferences = true
-                                break
-                            }
-                        }
-                    }
-                    
-                    if (foundReferences) {
-                        systemDeps.add(otherFullName)
-                    }
-                }
-                
-                // Always add the system to dependencies, even if it has no deps
-                dependencies[fullSystemName] = systemDeps.distinct()
-                if (systemDeps.isNotEmpty()) {
-                    dependencyDetails[fullSystemName] = systemDepDetails.map { (target, reasons) ->
-                        DependencyDetail(target, reasons.distinct())
-                    }
-                }
-            }
-        }
-        
-        // Add any remaining systems that weren't processed (standalone systems)
-        for (system in allSystems) {
-            if (system !in dependencies) {
-                dependencies[system] = emptyList()
-            }
-        }
-        
-        // Create nodes with details
-        val circularDeps = CircularDependencyDetector.findCircularDependencies(dependencies)
-        val circularNodes = CircularDependencyDetector.getCircularNodes(circularDeps)
-        
-        val nodes = dependencies.mapValues { (name, deps) ->
-            DependencyNode(
-                name = name.split('.').lastOrNull() ?: name,
-                fullName = name,
-                dependencies = deps,
-                isCircular = name in circularNodes,
-                details = dependencyDetails[name] ?: emptyList()
-            )
-        }
-        
-        return DependencyGraph(nodes, circularDeps, AnalysisType.SYSTEMS_ONLY)
-    }
-    
-    /**
-     * Filter out natural ECS Authoring-Baker-ComponentData-System-Job circular dependencies
-     * Ported from Python lines 499-590
-     */
-    private fun filterEcsPatterns(originalGraph: DependencyGraph): DependencyGraph {
-        val dependencies = originalGraph.nodes.mapValues { (_, node) -> node.dependencies }
-        val originalDetails = originalGraph.nodes.mapValues { (_, node) -> node.details }
-        
-        val filteredDeps = mutableMapOf<String, List<String>>()
-        val filteredDetails = mutableMapOf<String, List<DependencyDetail>>()
-        val ecsPatternEdges = mutableSetOf<Pair<String, String>>()
-        
-        // Identify ECS pattern groups (Authoring, Baker, ComponentData, System, Job, Event)
-        val ecsGroups = mutableMapOf<String, MutableMap<String, String>>()
-        
-        for (className in dependencies.keys) {
-            val shortName = className.split('.').lastOrNull() ?: className
-            var baseName: String? = null
-            var classType: String? = null
-            
-            when {
-                shortName.endsWith("Authoring") -> {
-                    baseName = shortName.dropLast(9) // Remove 'Authoring'
-                    classType = "authoring"
-                }
-                shortName.endsWith("AuthoringBaker") -> {
-                    baseName = shortName.dropLast(14) // Remove 'AuthoringBaker'
-                    classType = "baker"
-                }
-                shortName.endsWith("Baker") -> {
-                    baseName = shortName.dropLast(5) // Remove 'Baker'
-                    classType = "baker"
-                }
-                shortName.endsWith("System") -> {
-                    baseName = shortName.dropLast(6) // Remove 'System'
-                    classType = "system"
-                }
-                shortName.endsWith("Job") -> {
-                    baseName = shortName.dropLast(3) // Remove 'Job'
-                    classType = "job"
-                }
-                shortName.endsWith("Event") -> {
-                    baseName = shortName.dropLast(5) // Remove 'Event'
-                    classType = "event"
-                }
-                !shortName.endsWith("Manager") && !shortName.endsWith("UI") -> {
-                    // Likely a ComponentData struct
-                    baseName = shortName
-                    classType = "component"
-                }
-            }
-            
-            if (baseName != null && classType != null) {
-                ecsGroups.getOrPut(baseName) { mutableMapOf() }[classType] = className
-            }
-        }
-        
-        // Mark ECS pattern edges (any relationship within the same ECS group)
-        for ((baseName, group) in ecsGroups) {
-            if (group.size >= 2) { // Has at least 2 components of the ECS pattern
-                val groupClasses = group.values.toList()
-                for (class1 in groupClasses) {
-                    for (class2 in groupClasses) {
-                        if (class1 != class2) {
-                            ecsPatternEdges.add(Pair(class1, class2))
-                        }
-                    }
-                }
-            }
-        }
-        
-        // Additional pattern: Filter Job system patterns and System ↔ Component patterns
-        for ((fromClass, toClasses) in dependencies) {
-            for (toClass in toClasses) {
-                val fromShort = fromClass.split('.').lastOrNull() ?: fromClass
-                val toShort = toClass.split('.').lastOrNull() ?: toClass
-                
-                // Job ↔ Component pattern
-                if ((fromShort.endsWith("Job") && !toShort.endsWith("System") && !toShort.endsWith("Job") && !toShort.endsWith("Event")) ||
-                    (toShort.endsWith("Job") && !fromShort.endsWith("System") && !fromShort.endsWith("Job") && !fromShort.endsWith("Event"))) {
-                    ecsPatternEdges.add(Pair(fromClass, toClass))
-                }
-                
-                // Job ↔ System pattern
-                if ((fromShort.endsWith("Job") && toShort.endsWith("System")) ||
-                    (fromShort.endsWith("System") && toShort.endsWith("Job"))) {
-                    ecsPatternEdges.add(Pair(fromClass, toClass))
-                }
-                
-                // System ↔ Component pattern (Systems naturally reference Components they process)
-                if ((fromShort.endsWith("System") && !toShort.endsWith("System") && !toShort.endsWith("Job") &&
-                     !toShort.endsWith("Event") && !toShort.endsWith("Authoring") && !toShort.endsWith("Baker") &&
-                     !toShort.endsWith("Manager") && !toShort.endsWith("UI")) ||
-                    (toShort.endsWith("System") && !fromShort.endsWith("System") && !fromShort.endsWith("Job") &&
-                     !fromShort.endsWith("Event") && !fromShort.endsWith("Authoring") && !fromShort.endsWith("Baker") &&
-                     !fromShort.endsWith("Manager") && !fromShort.endsWith("UI"))) {
-                    
-                    // Check if they share the same base name (e.g., Health ↔ HealthCheckSystem)
-                    val fromBase = fromShort.replace(Regex("(System|Job|Event|Authoring|Baker)$"), "")
-                    val toBase = toShort.replace(Regex("(System|Job|Event|Authoring|Baker)$"), "")
-                    
-                    // Filter if they share a common base name or if one is a subset of the other
-                    if (fromBase.contains(toBase, ignoreCase = true) || toBase.contains(fromBase, ignoreCase = true) ||
-                        fromBase == toBase) {
-                        ecsPatternEdges.add(Pair(fromClass, toClass))
-                    }
-                }
-            }
-        }
-        
-        // Filter dependencies and details
-        for ((fromClass, toClasses) in dependencies) {
-            val filteredToClasses = toClasses.filter { toClass ->
-                Pair(fromClass, toClass) !in ecsPatternEdges
-            }
-            
-            val filteredClassDetails = originalDetails[fromClass]?.filter { detail ->
-                Pair(fromClass, detail.targetName) !in ecsPatternEdges
-            } ?: emptyList()
-            
-            if (filteredToClasses.isNotEmpty()) {
-                filteredDeps[fromClass] = filteredToClasses
-                if (filteredClassDetails.isNotEmpty()) {
-                    filteredDetails[fromClass] = filteredClassDetails
-                }
-            }
-        }
-        
-        // Create filtered nodes
-        val circularDeps = CircularDependencyDetector.findCircularDependencies(filteredDeps)
-        val circularNodes = CircularDependencyDetector.getCircularNodes(circularDeps)
-        
-        val nodes = filteredDeps.mapValues { (name, deps) ->
-            DependencyNode(
-                name = name.split('.').lastOrNull() ?: name,
-                fullName = name,
-                dependencies = deps,
-                isCircular = name in circularNodes,
-                details = filteredDetails[name] ?: emptyList()
-            )
-        }
-        
-        return DependencyGraph(nodes, circularDeps, AnalysisType.CLASS_FILTERED)
-    }
     
     companion object {
         fun getInstance(project: Project): DependencyAnalyzerService {

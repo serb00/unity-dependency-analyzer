@@ -1,0 +1,39 @@
+<svg width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="systemGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#9C27B0;stop-opacity:1" />
+      <stop offset="100%" style="stop-color:#7B1FA2;stop-opacity:1" />
+    </linearGradient>
+  </defs>
+  <!-- Unity DOTS System representation with ECS data flow -->
+  <!-- Main system container -->
+  <rect x="2" y="2" width="12" height="12" rx="2" fill="url(#systemGradient)" stroke="#4A148C" stroke-width="1"/>
+
+  <!-- DOTS system indicators - Entity processing flow -->
+  <!-- Input entities (left side) -->
+  <circle cx="4" cy="5" r="1" fill="#E1BEE7" stroke="#4A148C" stroke-width="0.5"/>
+  <circle cx="4" cy="8" r="1" fill="#E1BEE7" stroke="#4A148C" stroke-width="0.5"/>
+  <circle cx="4" cy="11" r="1" fill="#E1BEE7" stroke="#4A148C" stroke-width="0.5"/>
+  
+  <!-- Processing arrows (horizontal flow) -->
+
+  <!-- Central processing unit (system core) -->
+  <rect x="7.5" y="6.5" width="3" height="3" rx="0.5" fill="#FFFFFF" stroke="#4A148C" stroke-width="0.8"/>
+  <text x="9" y="9" font-family="monospace" font-size="2.5" fill="#4A148C" text-anchor="middle" font-weight="bold">S</text>
+
+  <!-- Output entities (right side) -->
+  <circle cx="12" cy="5" r="1" fill="#E1BEE7" stroke="#4A148C" stroke-width="0.5"/>
+  <circle cx="12" cy="8" r="1" fill="#E1BEE7" stroke="#4A148C" stroke-width="0.5"/>
+  <circle cx="12" cy="11" r="1" fill="#E1BEE7" stroke="#4A148C" stroke-width="0.5"/>
+  
+  <!-- Output arrows -->
+
+  <!-- DOTS identifier -->
+
+  <!-- Arrow marker definition -->
+  <defs>
+    <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#FFFFFF"/>
+    </marker>
+  </defs>
+</svg>

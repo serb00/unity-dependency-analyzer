@@ -12,6 +12,8 @@ object CircularDependencyDetector {
      * @return Set of circular dependency edges
      */
     fun findCircularDependencies(dependencies: Map<String, List<String>>): Set<Pair<String, String>> {
+        println("DEBUG CircularDependencyDetector: Starting analysis with ${dependencies.size} nodes")
+        
         val circularDeps = mutableSetOf<Pair<String, String>>()
         val circularNodes = mutableSetOf<String>()
         val visited = mutableSetOf<String>()
@@ -20,20 +22,26 @@ object CircularDependencyDetector {
         fun dfs(node: String, path: MutableList<String>): Boolean {
             if (node in recStack) {
                 // Found a cycle - add all edges in the cycle
+                println("DEBUG: Found cycle involving node '$node', path: $path")
                 val cycleStart = path.indexOf(node)
                 if (cycleStart >= 0) {
                     val cycle = path.subList(cycleStart, path.size) + node
+                    println("DEBUG: Full cycle detected: $cycle")
                     for (i in 0 until cycle.size - 1) {
-                        circularDeps.add(Pair(cycle[i], cycle[i + 1]))
+                        val edge = Pair(cycle[i], cycle[i + 1])
+                        circularDeps.add(edge)
                         circularNodes.add(cycle[i])
                         circularNodes.add(cycle[i + 1])
+                        println("DEBUG: Added circular edge: ${edge.first} -> ${edge.second}")
                     }
                 } else {
                     // Node not in path, just add the direct edge
                     if (path.isNotEmpty()) {
-                        circularDeps.add(Pair(path.last(), node))
+                        val edge = Pair(path.last(), node)
+                        circularDeps.add(edge)
                         circularNodes.add(path.last())
                         circularNodes.add(node)
+                        println("DEBUG: Added direct circular edge: ${edge.first} -> ${edge.second}")
                     }
                 }
                 return true
@@ -65,10 +73,24 @@ object CircularDependencyDetector {
             }
         }
         
+        println("DEBUG: Found ${circularDeps.size} potential circular dependencies before filtering:")
+        circularDeps.forEach { (from, to) ->
+            println("DEBUG:   $from -> $to")
+        }
+        
         // Filter to only include truly circular edges
-        return circularDeps.filter { (from, to) ->
-            isEdgeTrulyCircular(from, to, dependencies)
+        val trulyCircular = circularDeps.filter { (from, to) ->
+            val isCircular = isEdgeTrulyCircular(from, to, dependencies)
+            println("DEBUG: Edge $from -> $to is truly circular: $isCircular")
+            isCircular
         }.toSet()
+        
+        println("DEBUG: Final circular dependencies (${trulyCircular.size}):")
+        trulyCircular.forEach { (from, to) ->
+            println("DEBUG:   $from -> $to")
+        }
+        
+        return trulyCircular
     }
     
     /**

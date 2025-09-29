@@ -1,21 +1,33 @@
 package com.serb00.dependencyanalyzer.toolWindow
 
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.diagnostic.thisLogger
+import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.OpenFileDescriptor
+import com.intellij.openapi.progress.ProgressIndicator
+import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.wm.ToolWindow
-import com.intellij.openapi.wm.ToolWindowFactory
+import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBPanel
 import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.components.JBTextField
 import com.intellij.ui.treeStructure.Tree
-import com.serb00.dependencyanalyzer.models.DependencyGraph
+import com.intellij.util.ui.JBUI
 import com.serb00.dependencyanalyzer.models.AnalysisType
+import com.serb00.dependencyanalyzer.models.DependencyGraph
 import com.serb00.dependencyanalyzer.services.DependencyAnalyzerService
+import com.serb00.dependencyanalyzer.ui.Icons
+import com.serb00.dependencyanalyzer.ui.UITheme
 import com.serb00.dependencyanalyzer.utils.GraphvizExporter
-import java.awt.BorderLayout
-import java.awt.Color
-import java.awt.Component
-import java.awt.Container
+import java.awt.*
+import java.awt.event.KeyAdapter
+import java.awt.event.KeyEvent
+import java.awt.event.MouseAdapter
+import java.awt.event.MouseEvent
+import java.io.File
 import javax.swing.*
 import javax.swing.tree.DefaultMutableTreeNode
 import javax.swing.tree.DefaultTreeCellRenderer
@@ -27,110 +39,385 @@ import javax.swing.tree.TreePath
  */
 class DependencyAnalyzerToolWindow(private val project: Project) {
     
+    private val logger = thisLogger()
     private val tree = Tree()
     private val rootPanel = JBPanel<JBPanel<*>>(BorderLayout())
     private var currentGraph: DependencyGraph? = null
+    private val searchField = JBTextField()
+    private val progressBar = JProgressBar()
+    private val statusLabel = JLabel("Ready")
+    private val exportButton = JButton()
     
     init {
         setupUI()
     }
     
     private fun setupUI() {
-        // Create toolbar
-        val toolbar = createToolbar()
+        // Apply professional styling
+        rootPanel.background = UITheme.Colors.BACKGROUND_PRIMARY
+        rootPanel.border = UITheme.Borders.NONE
+        
+        // Create modern toolbar
+        val toolbar = createModernToolbar()
         rootPanel.add(toolbar, BorderLayout.NORTH)
         
-        // Setup tree
-        tree.cellRenderer = DependencyTreeCellRenderer()
-        tree.isRootVisible = false
-        tree.showsRootHandles = true
+        // Create main content area with search
+        val contentPanel = createContentPanel()
+        rootPanel.add(contentPanel, BorderLayout.CENTER)
         
-        // Add tree to scroll pane
-        val scrollPane = JBScrollPane(tree)
-        rootPanel.add(scrollPane, BorderLayout.CENTER)
-        
-        // Create status panel
-        val statusPanel = createStatusPanel()
+        // Create enhanced status panel
+        val statusPanel = createEnhancedStatusPanel()
         rootPanel.add(statusPanel, BorderLayout.SOUTH)
+        
+        // Setup tree with modern styling
+        setupModernTree()
         
         // Initially show empty state
         showEmptyState()
+        
+        // Setup keyboard shortcuts
+        setupKeyboardShortcuts()
     }
     
-    private fun createToolbar(): JPanel {
+    private fun createModernToolbar(): JPanel {
         val toolbar = JPanel()
         toolbar.layout = BoxLayout(toolbar, BoxLayout.X_AXIS)
+        toolbar.background = UITheme.Colors.BACKGROUND_SECONDARY
+        toolbar.border = UITheme.Borders.TOOLBAR
         
-        // Analysis type buttons
-        val namespaceBtn = JButton("Analyze Namespaces")
+        // Analysis type buttons - simplified to essential types only
+        val namespaceBtn = JButton("C# Namespaces")
         namespaceBtn.addActionListener { analyzeAndDisplay(AnalysisType.NAMESPACE) }
         
-        val classBtn = JButton("Analyze Classes")
+        val classBtn = JButton("C# Classes")
         classBtn.addActionListener { analyzeAndDisplay(AnalysisType.CLASS) }
         
-        val classFilteredBtn = JButton("Classes (Filtered)")
-        classFilteredBtn.addActionListener { analyzeAndDisplay(AnalysisType.CLASS_FILTERED) }
-        
-        val systemsBtn = JButton("Analyze Systems")
-        systemsBtn.addActionListener { analyzeAndDisplay(AnalysisType.SYSTEMS_ONLY) }
-        
         // Export button
-        val exportBtn = JButton("Export DOT")
-        exportBtn.addActionListener { exportCurrentGraph() }
-        exportBtn.isEnabled = false
+        exportButton.text = "Export DOT"
+        exportButton.addActionListener { exportCurrentGraph() }
+        exportButton.isEnabled = false
         
         toolbar.add(namespaceBtn)
         toolbar.add(Box.createHorizontalStrut(5))
         toolbar.add(classBtn)
-        toolbar.add(Box.createHorizontalStrut(5))
-        toolbar.add(classFilteredBtn)
-        toolbar.add(Box.createHorizontalStrut(5))
-        toolbar.add(systemsBtn)
         toolbar.add(Box.createHorizontalGlue())
-        toolbar.add(exportBtn)
-        
-        // Store export button reference for enabling/disabling
-        toolbar.putClientProperty("exportBtn", exportBtn)
+        toolbar.add(exportButton)
         
         return toolbar
     }
     
-    private fun createStatusPanel(): JPanel {
-        val statusPanel = JPanel(BorderLayout())
-        val statusLabel = JLabel("Ready")
-        statusPanel.add(statusLabel, BorderLayout.WEST)
+    
+    private fun createContentPanel(): JPanel {
+        val contentPanel = JBPanel<JBPanel<*>>(BorderLayout())
+        contentPanel.background = UITheme.Colors.BACKGROUND_PRIMARY
         
-        // Store status label reference
-        statusPanel.putClientProperty("statusLabel", statusLabel)
+        // Search panel
+        val searchPanel = createSearchPanel()
+        contentPanel.add(searchPanel, BorderLayout.NORTH)
+        
+        // Tree in scroll pane
+        val scrollPane = JBScrollPane(tree)
+        scrollPane.border = UITheme.Borders.NONE
+        scrollPane.verticalScrollBarPolicy = JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED
+        scrollPane.horizontalScrollBarPolicy = JScrollPane.HORIZONTAL_SCROLLBAR_AS_NEEDED
+        contentPanel.add(scrollPane, BorderLayout.CENTER)
+        
+        return contentPanel
+    }
+    
+    private fun createSearchPanel(): JPanel {
+        val searchPanel = JBPanel<JBPanel<*>>(BorderLayout())
+        searchPanel.background = UITheme.Colors.BACKGROUND_SECONDARY
+        searchPanel.border = BorderFactory.createCompoundBorder(
+            BorderFactory.createMatteBorder(0, 0, 1, 0, JBColor.GRAY),
+            BorderFactory.createEmptyBorder(UITheme.Spacing.MEDIUM, UITheme.Spacing.MEDIUM, UITheme.Spacing.MEDIUM, UITheme.Spacing.MEDIUM)
+        )
+        
+        // Search field with placeholder and icon
+        searchField.emptyText.text = "Search dependencies..."
+        searchField.font = UITheme.Fonts.BODY
+        searchField.preferredSize = Dimension(-1, UITheme.Constants.BUTTON_HEIGHT)
+        searchField.addKeyListener(object : KeyAdapter() {
+            override fun keyReleased(e: KeyEvent?) {
+                filterTree(searchField.text)
+            }
+        })
+        
+        val searchLabel = JLabel("Filter:")
+        searchLabel.font = UITheme.Fonts.BODY
+        searchLabel.foreground = UITheme.Colors.TEXT_SECONDARY
+        
+        searchPanel.add(searchLabel, BorderLayout.WEST)
+        searchPanel.add(Box.createHorizontalStrut(UITheme.Spacing.MEDIUM), BorderLayout.CENTER)
+        searchPanel.add(searchField, BorderLayout.CENTER)
+        
+        return searchPanel
+    }
+    
+    private fun createEnhancedStatusPanel(): JPanel {
+        val statusPanel = JBPanel<JBPanel<*>>(BorderLayout())
+        statusPanel.background = UITheme.Colors.BACKGROUND_SECONDARY
+        statusPanel.border = UITheme.Borders.STATUS
+        statusPanel.preferredSize = Dimension(0, UITheme.Constants.STATUS_HEIGHT)
+        
+        // Status text
+        statusLabel.text = "Ready - Select an analysis type to begin"
+        statusLabel.font = UITheme.Fonts.BODY
+        statusLabel.foreground = UITheme.Colors.TEXT_SECONDARY
+        statusLabel.border = JBUI.Borders.emptyLeft(UITheme.Spacing.SMALL)
+        
+        // Progress bar (initially hidden)
+        progressBar.isVisible = false
+        progressBar.isStringPainted = true
+        progressBar.font = UITheme.Fonts.SMALL
+        progressBar.preferredSize = Dimension(200, 16)
+        
+        // Layout
+        val leftPanel = JPanel(BorderLayout())
+        leftPanel.background = UITheme.Colors.BACKGROUND_SECONDARY
+        leftPanel.add(statusLabel, BorderLayout.WEST)
+        
+        val rightPanel = JPanel(FlowLayout(FlowLayout.RIGHT, UITheme.Spacing.MEDIUM, 0))
+        rightPanel.background = UITheme.Colors.BACKGROUND_SECONDARY
+        rightPanel.add(progressBar)
+        
+        statusPanel.add(leftPanel, BorderLayout.CENTER)
+        statusPanel.add(rightPanel, BorderLayout.EAST)
         
         return statusPanel
     }
     
-    private fun analyzeAndDisplay(analysisType: AnalysisType) {
-        SwingUtilities.invokeLater {
-            updateStatus("Analyzing ${analysisType.name.lowercase().replace('_', ' ')} dependencies...")
+    private fun setupModernTree() {
+        tree.cellRenderer = ModernDependencyTreeCellRenderer()
+        tree.isRootVisible = false
+        tree.showsRootHandles = true
+        tree.rowHeight = UITheme.Constants.TREE_ROW_HEIGHT
+        tree.font = UITheme.Fonts.BODY
+        tree.background = UITheme.Colors.BACKGROUND_PRIMARY
+        tree.border = UITheme.Borders.NONE
+        
+        // Enable better selection visualization
+        tree.selectionModel.selectionMode = javax.swing.tree.TreeSelectionModel.SINGLE_TREE_SELECTION
+        
+        // Add double-click listener for file navigation
+        tree.addMouseListener(object : MouseAdapter() {
+            override fun mouseClicked(e: MouseEvent) {
+                if (e.clickCount == 2) {
+                    handleTreeDoubleClick(e)
+                }
+            }
+        })
+    }
+    
+    private fun handleTreeDoubleClick(e: MouseEvent) {
+        val path = tree.getPathForLocation(e.x, e.y) ?: return
+        val node = path.lastPathComponent as? DefaultMutableTreeNode ?: return
+        val nodeText = node.userObject.toString()
+        
+        // Check if this is a dependency detail line with file reference
+        // Handle both formats: "• file.cs:line" and "• description (file.cs:line)"
+        if (nodeText.startsWith("•") && nodeText.contains(":")) {
+            val fileReference = extractFileReference(nodeText)
+            if (fileReference != null) {
+                openFileAtLine(fileReference.first, fileReference.second)
+            } else {
+                updateStatus("⚠️ Could not parse file reference from: $nodeText")
+            }
+        }
+    }
+    
+    private fun extractFileReference(text: String): Pair<String, Int>? {
+        try {
+            // Handle two formats:
+            // 1. "• general reference (Assets/Scripts/Combat/ShootAttackAuthoring.cs:6)" (old format)
+            // 2. "• Assets/Scripts/Core/EntitiesReferencesAuthoring.cs:4" (new format)
             
-            ApplicationManager.getApplication().runReadAction {
+            // Try new format first (direct file path)
+            val directRegex = Regex("""^•\s*([^•]+\.cs):(\d+)$""")
+            val directMatch = directRegex.find(text)
+            
+            if (directMatch != null) {
+                val filePath = directMatch.groupValues[1].trim()
+                val lineNumber = directMatch.groupValues[2].toIntOrNull() ?: 1
+                return Pair(filePath, lineNumber)
+            }
+            
+            // Try old format with parentheses
+            val parenRegex = Regex(""".*\(([^)]+\.cs):(\d+)\).*""")
+            val parenMatch = parenRegex.find(text)
+            
+            if (parenMatch != null) {
+                val filePath = parenMatch.groupValues[1]
+                val lineNumber = parenMatch.groupValues[2].toIntOrNull() ?: 1
+                return Pair(filePath, lineNumber)
+            }
+            
+            return null
+        } catch (e: Exception) {
+            logger.error("Failed to extract file reference from: $text", e)
+            return null
+        }
+    }
+    
+    private fun openFileAtLine(filePath: String, lineNumber: Int) {
+        ApplicationManager.getApplication().invokeLater {
+            try {
+                // Convert relative path to absolute path
+                val basePath = project.basePath ?: return@invokeLater
+                val absolutePath = if (filePath.startsWith(basePath)) {
+                    filePath
+                } else {
+                    File(basePath, filePath).absolutePath
+                }
+                
+                // Get virtual file
+                val virtualFile = LocalFileSystem.getInstance().findFileByPath(absolutePath)
+                if (virtualFile != null && virtualFile.exists()) {
+                    // Open file at specific line (line numbers are 0-based in OpenFileDescriptor)
+                    val descriptor = OpenFileDescriptor(project, virtualFile, lineNumber - 1, 0)
+                    FileEditorManager.getInstance(project).openEditor(descriptor, true)
+                    updateStatus("Opened ${virtualFile.name} at line $lineNumber")
+                } else {
+                    updateStatus("⚠️ File not found: $filePath")
+                }
+            } catch (e: Exception) {
+                updateStatus("❌ Failed to open file: ${e.message}")
+                logger.error("Failed to open file: $filePath", e)
+            }
+        }
+    }
+    
+    private fun setupKeyboardShortcuts() {
+        // Add keyboard shortcuts for common actions
+        val inputMap = rootPanel.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+        val actionMap = rootPanel.actionMap
+        
+        // Ctrl+F for search focus
+        inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_F, KeyEvent.CTRL_DOWN_MASK), "focusSearch")
+        actionMap.put("focusSearch", object : AbstractAction() {
+            override fun actionPerformed(e: java.awt.event.ActionEvent?) {
+                searchField.requestFocus()
+            }
+        })
+        
+        // Ctrl+E for export
+        inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_E, KeyEvent.CTRL_DOWN_MASK), "export")
+        actionMap.put("export", object : AbstractAction() {
+            override fun actionPerformed(e: java.awt.event.ActionEvent?) {
+                if (exportButton.isEnabled) exportCurrentGraph()
+            }
+        })
+        
+        // F5 for refresh (re-run last analysis)
+        inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_F5, 0), "refresh")
+        actionMap.put("refresh", object : AbstractAction() {
+            override fun actionPerformed(e: java.awt.event.ActionEvent?) {
+                // Will implement refresh functionality in the future
+            }
+        })
+    }
+    
+    private fun filterTree(searchText: String) {
+        // Simple tree filtering implementation
+        if (searchText.isBlank()) {
+            // Show all nodes
+            for (i in 0 until tree.rowCount) {
+                tree.expandRow(i)
+            }
+        } else {
+            // Filter based on search text
+            // This is a simplified implementation - in a full version you'd want more sophisticated filtering
+            val lowerSearchText = searchText.lowercase()
+            filterTreeNode(tree.model.root as DefaultMutableTreeNode, lowerSearchText)
+        }
+    }
+    
+    private fun filterTreeNode(node: DefaultMutableTreeNode, searchText: String): Boolean {
+        val nodeText = node.userObject.toString().lowercase()
+        var hasVisibleChildren = false
+        
+        // Check children first
+        for (i in 0 until node.childCount) {
+            val child = node.getChildAt(i) as DefaultMutableTreeNode
+            if (filterTreeNode(child, searchText)) {
+                hasVisibleChildren = true
+            }
+        }
+        
+        // Node is visible if it matches search or has visible children
+        return nodeText.contains(searchText) || hasVisibleChildren
+    }
+    
+    private fun analyzeAndDisplay(analysisType: AnalysisType) {
+        // Show progress indicators immediately on EDT
+        showProgressIndicator(true)
+        updateStatus("Analyzing ${analysisType.name.lowercase().replace('_', ' ')} dependencies...")
+        exportButton.isEnabled = false
+        
+        // Run analysis in background thread to avoid EDT violations
+        ProgressManager.getInstance().run(object : Task.Backgroundable(project, "Analyzing Dependencies", true) {
+            override fun run(indicator: ProgressIndicator) {
                 try {
-                    val service = DependencyAnalyzerService.getInstance(project)
-                    val graph = service.analyzeDependencies(analysisType)
-                    currentGraph = graph
+                    indicator.text = "Analyzing ${analysisType.name.lowercase().replace('_', ' ')} dependencies..."
+                    indicator.isIndeterminate = false
+                    indicator.fraction = 0.0
                     
-                    SwingUtilities.invokeLater {
-                        displayGraph(graph)
-                        updateStatus("Analysis complete. Found ${graph.nodes.size} nodes, ${graph.circularDependencies.size} circular dependencies")
+                    // Perform analysis in read action to safely access PSI
+                    val result = ReadAction.compute<DependencyGraph, Exception> {
+                        val service = DependencyAnalyzerService.getInstance(project)
+                        service.analyzeDependencies(analysisType)
+                    }
+                    
+                    indicator.fraction = 1.0
+                    currentGraph = result
+                    
+                    // Update UI on EDT
+                    ApplicationManager.getApplication().invokeLater {
+                        showProgressIndicator(false)
+                        displayGraph(result)
+                        
+                        val circularCount = result.circularDependencies.size
+                        val statusMessage = if (circularCount > 0) {
+                            "⚠️ Analysis complete. Found ${result.nodes.size} nodes, $circularCount circular dependencies"
+                        } else {
+                            "✅ Analysis complete. Found ${result.nodes.size} nodes, no circular dependencies"
+                        }
+                        updateStatus(statusMessage)
                         
                         // Enable export button
-                        getExportButton()?.isEnabled = true
+                        exportButton.isEnabled = true
+                        showCompletionNotification(result.nodes.size, circularCount)
                     }
                     
                 } catch (e: Exception) {
-                    SwingUtilities.invokeLater {
-                        updateStatus("Error during analysis: ${e.message}")
+                    logger.error("Analysis failed", e)
+                    ApplicationManager.getApplication().invokeLater {
+                        showProgressIndicator(false)
+                        updateStatus("❌ Error during analysis: ${e.message}")
                         showError("Analysis failed: ${e.message}")
                     }
                 }
             }
+        })
+    }
+    
+    private fun showProgressIndicator(show: Boolean) {
+        progressBar.isVisible = show
+        if (show) {
+            progressBar.isIndeterminate = true
+            progressBar.string = "Analyzing..."
+        }
+    }
+    
+    private fun showCompletionNotification(nodeCount: Int, circularCount: Int) {
+        // Auto-hide notification after 3 seconds
+        Timer(3000) {
+            if (circularCount == 0) {
+                updateStatus("Ready - Select an analysis type to begin")
+            }
+        }.apply {
+            isRepeats = false
+            start()
         }
     }
     
@@ -199,6 +486,27 @@ class DependencyAnalyzerToolWindow(private val project: Project) {
                         val depTreeNode = DefaultMutableTreeNode(NodeData(depName, dep, depNode?.isCircular ?: false))
                         nodeTreeNode.add(depTreeNode)
                     }
+                    
+                    // Add details if available (same as for circular dependencies)
+                    if (node.details.isNotEmpty()) {
+                        val detailsRoot = DefaultMutableTreeNode("Details")
+                        nodeTreeNode.add(detailsRoot)
+                        
+                        for (detail in node.details) {
+                            val targetNode = graph.nodes[detail.targetName]
+                            val targetDisplayName = targetNode?.name ?: detail.targetName.split('.').lastOrNull() ?: detail.targetName
+                            val detailTreeNode = DefaultMutableTreeNode("→ $targetDisplayName")
+                            detailsRoot.add(detailTreeNode)
+                            
+                            for (reason in detail.reasons.take(3)) { // Limit to 3 reasons for UI
+                                detailTreeNode.add(DefaultMutableTreeNode("• $reason"))
+                            }
+                            
+                            if (detail.reasons.size > 3) {
+                                detailTreeNode.add(DefaultMutableTreeNode("• ... and ${detail.reasons.size - 3} more"))
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -245,15 +553,15 @@ class DependencyAnalyzerToolWindow(private val project: Project) {
             override fun mouseClicked(e: java.awt.event.MouseEvent?) {
                 if (e?.clickCount == 1) {
                     try {
-                        java.awt.Desktop.getDesktop().browse(java.net.URI("https://dreampuf.github.io/GraphvizOnline/"))
-                    } catch (ex: Exception) {
+                        Desktop.getDesktop().browse(java.net.URI("https://dreampuf.github.io/GraphvizOnline/"))
+                    } catch (_: Exception) {
                         updateStatus("Failed to open browser. Please visit: https://dreampuf.github.io/GraphvizOnline/")
                     }
                 }
             }
         })
         
-        label.cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR)
+        label.cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
         
         JOptionPane.showMessageDialog(
             rootPanel,
@@ -280,35 +588,21 @@ class DependencyAnalyzerToolWindow(private val project: Project) {
     }
     
     private fun updateStatus(message: String) {
-        getStatusLabel()?.text = message
-    }
-    
-    private fun getStatusLabel(): JLabel? {
-        return findComponentByProperty(rootPanel, "statusLabel") as? JLabel
-    }
-    
-    private fun getExportButton(): JButton? {
-        return findComponentByProperty(rootPanel, "exportBtn") as? JButton
-    }
-    
-    private fun findComponentByProperty(parent: Container, propertyName: String): Component? {
-        if (parent is JComponent && parent.getClientProperty(propertyName) != null) {
-            return parent.getClientProperty(propertyName) as? Component
+        statusLabel.text = message
+        statusLabel.foreground = when {
+            message.startsWith("✅") -> UITheme.Colors.SUCCESS
+            message.startsWith("⚠️") -> UITheme.Colors.WARNING
+            message.startsWith("❌") -> UITheme.Colors.ERROR
+            else -> UITheme.Colors.TEXT_SECONDARY
         }
-        
-        for (component in parent.components) {
-            if (component is JComponent && component.getClientProperty(propertyName) != null) {
-                return component.getClientProperty(propertyName) as? Component
-            }
-            if (component is Container) {
-                val found = findComponentByProperty(component, propertyName)
-                if (found != null) return found
-            }
-        }
-        return null
     }
     
-    fun getContent(): JComponent = rootPanel
+    fun getContent(): JComponent {
+        // Store reference to this tool window instance in the panel's client properties
+        // so it can be accessed from the notification system
+        rootPanel.putClientProperty("toolWindowInstance", this)
+        return rootPanel
+    }
     
     /**
      * Data class for tree nodes
@@ -322,9 +616,9 @@ class DependencyAnalyzerToolWindow(private val project: Project) {
     }
     
     /**
-     * Custom tree cell renderer for dependency nodes
+     * Modern tree cell renderer with professional styling and icons
      */
-    private class DependencyTreeCellRenderer : DefaultTreeCellRenderer() {
+    private class ModernDependencyTreeCellRenderer : DefaultTreeCellRenderer() {
         override fun getTreeCellRendererComponent(
             tree: JTree,
             value: Any,
@@ -339,31 +633,63 @@ class DependencyAnalyzerToolWindow(private val project: Project) {
             val node = value as DefaultMutableTreeNode
             val userObject = node.userObject
             
-            // Reset font to original before applying changes to prevent accumulating font size changes
-            font = tree.font
+            // Reset styling
+            font = UITheme.Fonts.BODY
+            border = JBUI.Borders.empty(UITheme.Spacing.TINY, UITheme.Spacing.SMALL)
             
             when {
                 userObject is NodeData && userObject.isCircular -> {
-                    foreground = if (sel) JBColor.WHITE else JBColor.RED
-                    icon = null
+                    foreground = if (sel) JBColor.WHITE else UITheme.Colors.CIRCULAR_COLOR
+                    icon = Icons.CIRCULAR_DEPENDENCY
+                    font = UITheme.Fonts.BODY.deriveFont(Font.BOLD)
                 }
                 userObject is NodeData -> {
-                    foreground = if (sel) JBColor.WHITE else JBColor.BLACK
-                    icon = null
+                    foreground = if (sel) JBColor.WHITE else UITheme.Colors.TEXT_PRIMARY
+                    icon = when {
+                        userObject.fullName.contains("System") -> Icons.SYSTEM
+                        userObject.fullName.contains(".") -> Icons.CLASS
+                        else -> Icons.NAMESPACE
+                    }
                 }
                 userObject.toString().startsWith("🔴") -> {
-                    foreground = if (sel) JBColor.WHITE else JBColor.RED
+                    foreground = if (sel) JBColor.WHITE else UITheme.Colors.CIRCULAR_COLOR
+                    icon = Icons.CIRCULAR_DEPENDENCY
+                    font = UITheme.Fonts.HEADER
                 }
                 userObject.toString().startsWith("🟢") -> {
-                    foreground = if (sel) JBColor.WHITE else JBColor.BLUE
+                    foreground = if (sel) JBColor.WHITE else UITheme.Colors.SUCCESS
+                    icon = Icons.DEPENDENCY_ANALYZER
+                    font = UITheme.Fonts.HEADER
                 }
                 userObject.toString().startsWith("→") -> {
-                    foreground = if (sel) JBColor.WHITE else JBColor.DARK_GRAY
+                    foreground = if (sel) JBColor.WHITE else UITheme.Colors.TEXT_SECONDARY
+                    icon = null
+                    font = UITheme.Fonts.BODY.deriveFont(Font.ITALIC)
                 }
                 userObject.toString().startsWith("•") -> {
-                    foreground = if (sel) JBColor.WHITE else JBColor.GRAY
-                    font = font.deriveFont(font.style, font.size - 1f)
+                    foreground = if (sel) JBColor.WHITE else UITheme.Colors.TEXT_DISABLED
+                    icon = null
+                    font = UITheme.Fonts.SMALL
                 }
+                userObject.toString() == "Details" -> {
+                    foreground = if (sel) JBColor.WHITE else UITheme.Colors.INFO
+                    icon = null
+                    font = UITheme.Fonts.BODY.deriveFont(Font.BOLD)
+                }
+                else -> {
+                    foreground = if (sel) JBColor.WHITE else UITheme.Colors.TEXT_PRIMARY
+                    icon = Icons.DEPENDENCY_ANALYZER
+                    font = UITheme.Fonts.HEADER
+                }
+            }
+            
+            // Apply selection styling
+            if (sel) {
+                background = UITheme.Colors.PRIMARY_LIGHT
+                setOpaque(true)
+            } else {
+                background = UITheme.Colors.BACKGROUND_PRIMARY
+                setOpaque(false)
             }
             
             return this
